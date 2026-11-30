@@ -1,9 +1,9 @@
 cask "uniterm" do
   arch arm: "arm64", intel: "amd64"
   depends_on :macos
-  version "2.0.0"
-  sha256 arm: "f75855ec5e95a34298e3243a87b063b420bf88b2d074fc4c9c285ecbae05097e",
-         intel: "693d6c344f3702624220849274dbc3409934e2a2b719f17ddb6f833ab7b78595"
+  version "2.0.1"
+  sha256 arm: "379882ced22a90038678fc02baf3c7720770a893be86568d6ddfee8baa8dd24e",
+         intel: "5f9a868a92756ae4681dc42d8290164500301c8960c34ba1b2f5f196d81d2102"
 
   url "https://github.com/ys-ll/uniterm/releases/download/v#{version}/uniterm-darwin-#{arch}-v#{version}.dmg"
   name "uniTerm"
