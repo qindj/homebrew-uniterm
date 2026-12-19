@@ -1,0 +1,264 @@
+# Keep Casks/uniterm.rb in step with upstream ys-ll/uniterm releases.
+#
+# One workflow, two jobs, so the check stays cheap and the bump is proven:
+#   update (ubuntu)   hourly: newest upstream release -> version + both sha256
+#                     (arm64/amd64) rewritten from the release assets' GitHub
+#                     digest, committed straight to the default branch.
+#   verify (macos-15) only when the cask changed (or a human pushed a cask
+#                     edit): real Homebrew loads the cask with no deprecation
+#                     warnings, installs it, and the installed version must
+#                     match the cask. Bot pushes (GITHUB_TOKEN) do not trigger
+#                     workflows, which is why verify lives in this same file.
+
+name: Update uniterm cask
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rewrite the cask even if it already matches upstream'
+        type: boolean
+        default: false
+      tag:
+        description: 'Upstream release tag to use (blank = latest stable)'
+        type: string
+        required: false
+  schedule:
+    - cron: '41 * * * *'          # hourly; GitHub schedules are best-effort
+  push:
+    paths:
+      - 'Casks/**'                # human cask edits get verified
+      - '.github/workflows/update-cask.yml'
+
+permissions:
+  contents: write                 # commit the bump back to the default branch
+
+concurrency:
+  group: uniterm-cask
+  cancel-in-progress: false       # never cancel a half-done commit / verify
+
+env:
+  UPSTREAM: ys-ll/uniterm
+  CASK_FILE: Casks/uniterm.rb
+
+jobs:
+  update:
+    name: Bump cask from upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Resolve upstream release and rewrite the cask
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_IN: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          api() { curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
+
+          if [ -n "${TAG_IN:-}" ]; then
+            rel=$(api "https://api.github.com/repos/${UPSTREAM}/releases/tags/${TAG_IN}")
+          else
+            rel=$(api "https://api.github.com/repos/${UPSTREAM}/releases/latest")
+          fi
+          TAG=$(jq -r '.tag_name // empty' <<<"$rel")
+          [ -n "$TAG" ] || { echo "::error::cannot read the upstream release"; exit 1; }
+          VERSION="${TAG#v}"
+          echo "upstream: ${TAG} (version ${VERSION})"
+
+          # sha256 comes from the release asset's own digest field, so nothing is
+          # downloaded here. Asset names the cask's url expands to:
+          #   uniterm-darwin-${arch}-v${version}.dmg   with arch arm=arm64, intel=amd64
+          sha_of() {
+            local name="$1" digest
+            digest=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // empty' <<<"$rel")
+            case "$digest" in
+              sha256:*) digest="${digest#sha256:}" ;;
+              *) echo "::error::no sha256 digest for asset ${name} in ${TAG}"; return 1 ;;
+            esac
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest for ${name}: ${digest}"; return 1; }
+            echo "$digest"
+          }
+          NEW_ARM=$(sha_of "uniterm-darwin-arm64-v${VERSION}.dmg") || exit 1
+          NEW_INTEL=$(sha_of "uniterm-darwin-amd64-v${VERSION}.dmg") || exit 1
+          export NEW_VERSION="$VERSION" NEW_ARM NEW_INTEL
+          echo "assets: arm=${NEW_ARM} intel=${NEW_INTEL}"
+
+          python3 - "$CASK_FILE" <<'PATCHEOF'
+          import os
+          import re
+          import sys
+
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          new_version = os.environ["NEW_VERSION"]
+          new_arm = os.environ["NEW_ARM"]
+          new_intel = os.environ["NEW_INTEL"]
+          force = os.environ.get("FORCE", "") == "true"
+
+
+          def fail(msg):
+              print("::error::" + msg)
+              raise SystemExit(1)
+
+
+          # The cask this tap owns: one `version` line and a two-line `sha256 arm:/intel:` stanza.
+          m = re.search(r'^  version "([^"]+)"$', text, re.M)
+          if not m:
+              fail('cask has no `  version "..."` line')
+          cur_version = m.group(1)
+
+          h = re.search(r'^  sha256 arm: "([0-9a-f]{64})",\s*\n\s+intel: "([0-9a-f]{64})"$', text, re.M)
+          if not h:
+              fail("cask sha256 is not the two-line `arm:` / `intel:` form")
+          cur_arm, cur_intel = h.group(1), h.group(2)
+
+          same = (cur_version, cur_arm, cur_intel) == (new_version, new_arm, new_intel)
+
+
+          def key(v):
+              return tuple(int(p) for p in v.split(".")) if re.fullmatch(r"\d+(?:\.\d+)*", v) else None
+
+
+          ck, nk = key(cur_version), key(new_version)
+          if not force and not same and ck and nk and nk < ck:
+              print(f"cask {cur_version} is ahead of upstream {new_version}: leaving it alone")
+              changed = False
+          elif same and not force:
+              print(f"cask already at {cur_version} with matching sha256: nothing to do")
+              changed = False
+          else:
+              updated = re.sub(
+                  r'^(  version ")[^"]+(")$',
+                  lambda mm: mm.group(1) + new_version + mm.group(2),
+                  text,
+                  count=1,
+                  flags=re.M,
+              )
+              hm = re.search(
+                  r'^(  sha256 arm: ")[0-9a-f]{64}(",)(\s*\n\s+intel: ")[0-9a-f]{64}(")$',
+                  updated,
+                  re.M,
+              )
+              if not hm:
+                  fail("could not rewrite the sha256 stanza")
+              updated = (
+                  updated[: hm.start()]
+                  + hm.group(1)
+                  + new_arm
+                  + hm.group(2)
+                  + hm.group(3)
+                  + new_intel
+                  + hm.group(4)
+                  + updated[hm.end() :]
+              )
+              changed = updated != text
+              if changed:
+                  open(path, "w", encoding="utf-8", newline="\n").write(updated)
+                  print(f"cask updated: {cur_version} -> {new_version}")
+                  print(f"  arm   {cur_arm} -> {new_arm}")
+                  print(f"  intel {cur_intel} -> {new_intel}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"changed={'true' if changed else 'false'}\n")
+
+          PATCHEOF
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push the bump
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- "$CASK_FILE"; then
+            echo "cask is already up to date (${VERSION}) — nothing to commit"
+            exit 0
+          fi
+          git diff --stat -- "$CASK_FILE"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CASK_FILE"
+          git commit -m "cask: uniterm ${VERSION}"
+          pushed=false
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${BRANCH}"; then pushed=true; break; fi
+            echo "push rejected (attempt ${attempt}) — rebasing on the moved branch"
+            git pull --rebase origin "${BRANCH}"
+          done
+          [ "$pushed" = true ] || { echo "::error::could not push the cask update"; exit 1; }
+
+  verify:
+    name: Install the cask (macOS arm64)
+    needs: update
+    if: needs.update.outputs.changed == 'true' || github.event_name == 'push' || inputs.force == true
+    runs-on: macos-15             # arm64: installs the arm64 dmg and checks its sha256
+    timeout-minutes: 25
+    env:
+      HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+      NONINTERACTIVE: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Homebrew version
+        run: brew --version
+      - name: Tap this checkout
+        # homebrew-uniterm is the tap repo, so the one-argument name is qindj/uniterm.
+        run: |
+          set -euo pipefail
+          brew tap qindj/uniterm "file://${GITHUB_WORKSPACE}"
+          brew tap | grep -qx 'qindj/uniterm' || brew tap | grep qindj/uniterm
+      - name: Trust this one cask
+        run: brew trust --cask qindj/uniterm/uniterm
+      - name: Load the cask (fails on deprecation warnings or errors)
+        id: load
+        run: |
+          set -euo pipefail
+          out=$(brew info --cask qindj/uniterm/uniterm 2>&1 || true)
+          printf '%s\n' "$out"
+          if grep -qiE 'deprecat|Error:|Refusing' <<<"$out"; then
+            echo "::error::the cask emits deprecation warnings or fails to load"
+            exit 1
+          fi
+          declared=$(brew info --cask --json=v2 qindj/uniterm/uniterm | jq -r '.casks[0].version // empty')
+          echo "declared version: ${declared}"
+          [ -n "$declared" ] || { echo "::error::brew reports no cask version"; exit 1; }
+          grep -qF "$declared" <<<"$out" || { echo "::error::brew info disagrees with the declared version"; exit 1; }
+          echo "version=${declared}" >> "$GITHUB_OUTPUT"
+      - name: Audit (informational, never blocks)
+        continue-on-error: true
+        run: brew audit --cask --online qindj/uniterm/uniterm
+      - name: Install the cask for real
+        run: |
+          set -euo pipefail
+          brew install --cask qindj/uniterm/uniterm
+          app="/Applications/uniTerm.app"
+          test -d "$app" || { echo "::error::${app} was not installed"; exit 1; }
+          echo "installed: $app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" || true
+          brew list --cask --versions uniterm
+          installed=$(brew list --cask --versions uniterm | awk '{print $2}')
+          declared="${{ steps.load.outputs.version }}"
+          [ "$installed" = "$declared" ] || { echo "::error::installed ${installed} != cask declared ${declared}"; exit 1; }
+          echo "OK: installed uniterm ${installed} matches the cask"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### uniterm cask"
+            echo ""
+            echo "- upstream release: \`${{ needs.update.outputs.version }}\`"
+            echo "- cask changed: \`${{ needs.update.outputs.changed }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
