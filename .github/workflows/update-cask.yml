@@ -1,7 +1,7 @@
 # Keep Casks/uniterm.rb in step with upstream ys-ll/uniterm releases.
 #
 # One workflow, two jobs, so the check stays cheap and the bump is proven:
-#   update (ubuntu)   hourly: newest upstream release -> version + both sha256
+#   update (ubuntu)   daily: newest upstream release -> version + both sha256
 #                     (arm64/amd64) rewritten from the release assets' GitHub
 #                     digest, committed straight to the default branch.
 #   verify (macos-15) only when the cask changed (or a human pushed a cask
@@ -24,7 +24,7 @@ on:
         type: string
         required: false
   schedule:
-    - cron: '41 * * * *'          # hourly; GitHub schedules are best-effort
+    - cron: '41 5 * * *'        # daily 05:41 UTC (13:41 China); schedules are best-effort
   push:
     paths:
       - 'Casks/**'                # human cask edits get verified
